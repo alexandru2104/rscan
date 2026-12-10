@@ -1,3 +1,4 @@
+use crate::quarantine;
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 use std::fs::File;
@@ -144,12 +145,18 @@ pub fn run_scan(folder: &str, bad_hashes: Arc<HashSet<String>>, workers: usize) 
             Ok(Verdict::HashMatch) => {
                 scanned += 1;
                 detected += 1;
-                println!("[DETECTAT - HASH]  {}", path.display());
+                match quarantine::move_to_quarantine(&path, "quarantine") {
+                    Ok(q_path) => println!("[DETECTAT - HASH]  {} -> {}", path.display(), q_path.display()),
+                    Err(err) => eprintln!("[DETECTAT - HASH]  {} (eroare carantina: {})", path.display(), err),
+                }
             }
             Ok(Verdict::Eicar) => {
                 scanned += 1;
                 detected += 1;
-                println!("[DETECTAT - EICAR] {}", path.display());
+                match quarantine::move_to_quarantine(&path, "quarantine") {
+                    Ok(q_path) => println!("[DETECTAT - EICAR] {} -> {}", path.display(), q_path.display()),
+                    Err(err) => eprintln!("[DETECTAT - EICAR] {} (eroare carantina: {})", path.display(), err),
+                }
             }
             Err(err) => {
                 eprintln!("avertisment: nu pot citi {}: {}", path.display(), err);

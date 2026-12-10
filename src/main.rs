@@ -1,3 +1,4 @@
+mod quarantine;
 mod scan;
 
 use std::collections::HashSet;
