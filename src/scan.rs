@@ -2,10 +2,18 @@ use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 use std::fs::File;
 use std::io::Read;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::{mpsc, Arc, Mutex};
+use std::thread;
 use walkdir::WalkDir;
 
 const EICAR: &[u8] = b"X5O!P%@AP[4\\PZX54(P^)7CC)7}$EICAR-STANDARD-ANTIVIRUS-TEST-FILE!$H+H*";
+
+enum Verdict {
+    Clean,
+    HashMatch,
+    Eicar,
+}
 
 fn hash_file(path: &Path) -> std::io::Result<String> {
     let mut file = File::open(path)?;
@@ -55,52 +63,103 @@ fn has_eicar(path: &Path) -> std::io::Result<bool> {
     Ok(false)
 }
 
-pub fn run_scan(folder: &str, bad_hashes: &HashSet<String>) -> (usize, usize) {
+fn check_file(path: &Path, bad_hashes: &HashSet<String>) -> std::io::Result<Verdict> {
+    if has_eicar(path)? {
+        return Ok(Verdict::Eicar);
+    }
+
+    let h = hash_file(path)?;
+    if bad_hashes.contains(&h) {
+        return Ok(Verdict::HashMatch);
+    }
+
+    Ok(Verdict::Clean)
+}
+
+pub fn run_scan(folder: &str, bad_hashes: Arc<HashSet<String>>, workers: usize) -> (usize, usize) {
+    let (jobs_tx, jobs_rx) = mpsc::channel::<PathBuf>();
+    let (res_tx, res_rx) = mpsc::channel::<(PathBuf, Result<Verdict, std::io::Error>)>();
+
+    let root = folder.to_string();
+    let walker_handle = thread::spawn(move || {
+        for entry in WalkDir::new(&root) {
+            let e = match entry {
+                Ok(e) => e,
+                Err(err) => {
+                    eprintln!("avertisment: {}", err);
+                    continue;
+                }
+            };
+
+            if !e.file_type().is_file() {
+                continue;
+            }
+
+            if jobs_tx.send(e.into_path()).is_err() {
+                break;
+            }
+        }
+    });
+
+    let shared_rx = Arc::new(Mutex::new(jobs_rx));
+    let mut worker_handles = Vec::new();
+
+    for _ in 0..workers {
+        let rx = Arc::clone(&shared_rx);
+        let tx = res_tx.clone();
+        let hashes = Arc::clone(&bad_hashes);
+
+        let handle = thread::spawn(move || loop {
+            let next_path = {
+                let guard = match rx.lock() {
+                    Ok(g) => g,
+                    Err(_) => break,
+                };
+                guard.recv()
+            };
+
+            let path = match next_path {
+                Ok(p) => p,
+                Err(_) => break,
+            };
+
+            let verdict = check_file(&path, &hashes);
+            let _ = tx.send((path, verdict));
+        });
+
+        worker_handles.push(handle);
+    }
+
+    drop(res_tx);
+
     let mut scanned = 0;
     let mut detected = 0;
 
-    for entry in WalkDir::new(folder) {
-        let e = match entry {
-            Ok(e) => e,
-            Err(err) => {
-                eprintln!("avertisment: {}", err);
-                continue;
+    for (path, verdict) in res_rx {
+        match verdict {
+            Ok(Verdict::Clean) => {
+                scanned += 1;
+                println!("ok         {}", path.display());
             }
-        };
-
-        if !e.file_type().is_file() {
-            continue;
-        }
-
-        let path = e.path();
-        match has_eicar(path) {
-            Ok(true) => {
+            Ok(Verdict::HashMatch) => {
+                scanned += 1;
+                detected += 1;
+                println!("[DETECTAT - HASH]  {}", path.display());
+            }
+            Ok(Verdict::Eicar) => {
                 scanned += 1;
                 detected += 1;
                 println!("[DETECTAT - EICAR] {}", path.display());
-                continue;
             }
-            Ok(false) => {}
             Err(err) => {
                 eprintln!("avertisment: nu pot citi {}: {}", path.display(), err);
-                continue;
             }
         }
+    }
 
-        match hash_file(path) {
-            Ok(h) => {
-                scanned += 1;
-                if bad_hashes.contains(&h) {
-                    detected += 1;
-                    println!("[DETECTAT - HASH]  {}", path.display());
-                } else {
-                    println!("ok         {}", path.display());
-                }
-            }
-            Err(err) => {
-                eprintln!("avertisment: nu pot citi {}: {}", path.display(), err);
-            }
-        }
+    let _ = walker_handle.join();
+    for h in worker_handles {
+        let _ = h.join();
     }
 
     (scanned, detected)
